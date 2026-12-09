@@ -109,7 +109,7 @@ async fn security_headers(req: Request, next: Next) -> Response {
     headers.insert(
         header::CONTENT_SECURITY_POLICY,
         HeaderValue::from_static(
-            "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
+            "default-src 'none'; style-src 'unsafe-inline'; form-action 'self' https://www.linkedin.com; frame-ancestors 'none'; base-uri 'none'",
         ),
     );
     headers.insert(
@@ -340,18 +340,26 @@ async fn select(
 ) -> Result<Redirect, AppError> {
     verify_csrf(&app, &headers, &form._csrf)?;
 
-    let persisted = {
-        let mut session = app.inner.session.lock().await;
-        let chosen = session.select_org(&form.owner)?;
-        let auth = session.auth().ok_or(DomainError::NotAuthenticated)?;
-        PersistedSession {
-            mode: auth.mode,
-            token: auth.token.clone(),
-            owner: Some(chosen),
-        }
+    let (mode, token, chosen) = {
+        let session = app.inner.session.lock().await;
+        session.resolve_org_selection(&form.owner)?
     };
 
-    persist_session(app.inner.tokens.clone(), persisted).await?;
+    persist_session(
+        app.inner.tokens.clone(),
+        PersistedSession {
+            mode,
+            token,
+            owner: Some(chosen.clone()),
+        },
+    )
+    .await?;
+
+    {
+        let mut session = app.inner.session.lock().await;
+        session.commit_org_selection(chosen)?;
+    }
+
     Ok(Redirect::to("/"))
 }
 
@@ -419,7 +427,7 @@ async fn publish(
 
     {
         let mut session = app.inner.session.lock().await;
-        session.mark_published();
+        session.mark_published(&asset);
     }
 
     Ok(Redirect::to("/"))
@@ -437,22 +445,32 @@ async fn end(
         session.begin_end_event()?
     };
 
-    if !app.inner.end_grace_period.is_zero() {
-        tokio::time::sleep(app.inner.end_grace_period).await;
-    }
+    // Run the grace period and LinkedIn API call in a detached task so cancelling
+    // or closing the browser request mid-wait can never strand `ending = true`.
+    let inner = Arc::clone(&app.inner);
+    let result = tokio::spawn(async move {
+        if !inner.end_grace_period.is_zero() {
+            tokio::time::sleep(inner.end_grace_period).await;
+        }
 
-    match app.inner.linkedin.end_live_event(&token, &asset).await {
-        Ok(()) => {
-            let mut session = app.inner.session.lock().await;
-            session.finish_end_event(&asset);
-            Ok(Redirect::to("/"))
+        match inner.linkedin.end_live_event(&token, &asset).await {
+            Ok(()) => {
+                let mut session = inner.session.lock().await;
+                session.finish_end_event(&asset);
+                Ok(())
+            }
+            Err(err) => {
+                let mut session = inner.session.lock().await;
+                session.abort_end_event(&asset);
+                Err(AppError::from(err))
+            }
         }
-        Err(err) => {
-            let mut session = app.inner.session.lock().await;
-            session.abort_end_event(&asset);
-            Err(AppError::from(err))
-        }
-    }
+    })
+    .await
+    .map_err(|_| AppError::internal("Event termination task interrupted"))?;
+
+    result?;
+    Ok(Redirect::to("/"))
 }
 
 async fn disconnect(

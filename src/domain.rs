@@ -67,10 +67,10 @@ pub struct Owner {
     pub name: String,
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IngestEndpoint {
     server: String,
-    stream_key: String,
+    stream_key: SecretString,
 }
 
 impl IngestEndpoint {
@@ -97,10 +97,11 @@ impl IngestEndpoint {
         server_url.set_fragment(None);
         server_url.set_path(&format!("/{app_path}"));
 
-        let stream_key = match parsed.query() {
+        let raw_stream_key = match parsed.query() {
             Some(query) if !query.is_empty() => format!("{raw_key}?{query}"),
             _ => raw_key.to_string(),
         };
+        let stream_key = SecretString::new(raw_stream_key).ok_or(DomainError::InvalidIngestUrl)?;
 
         Ok(Self {
             server: server_url.to_string(),
@@ -113,16 +114,7 @@ impl IngestEndpoint {
     }
 
     pub fn stream_key(&self) -> &str {
-        &self.stream_key
-    }
-}
-
-impl fmt::Debug for IngestEndpoint {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("IngestEndpoint")
-            .field("server", &self.server)
-            .field("stream_key", &"[REDACTED]")
-            .finish()
+        self.stream_key.expose()
     }
 }
 
@@ -134,19 +126,10 @@ pub struct BroadcastEvent {
     pub ending: bool,
 }
 
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 struct PendingOAuth {
     mode: TargetMode,
-    state: String,
-}
-
-impl fmt::Debug for PendingOAuth {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("PendingOAuth")
-            .field("mode", &self.mode)
-            .field("state", &"[REDACTED]")
-            .finish()
-    }
+    state: SecretString,
 }
 
 #[derive(Debug, Clone)]
@@ -183,12 +166,10 @@ impl SessionState {
     }
 
     pub fn begin_oauth(&mut self, mode: TargetMode) -> Result<String, DomainError> {
-        let state = random_hex(32)?;
-        self.pending_oauth = Some(PendingOAuth {
-            mode,
-            state: state.clone(),
-        });
-        Ok(state)
+        let raw_state = random_hex(32)?;
+        let state = SecretString::new(&raw_state).ok_or(DomainError::EntropyFailure)?;
+        self.pending_oauth = Some(PendingOAuth { mode, state });
+        Ok(raw_state)
     }
 
     /// Validates and consumes the pending OAuth state nonce (single-use).
@@ -202,7 +183,9 @@ impl SessionState {
             .ok_or(DomainError::OAuthStateMismatch)?;
         let received = received_state.ok_or(DomainError::OAuthStateMismatch)?;
 
-        if received.is_empty() || !constant_time_eq(pending.state.as_bytes(), received.as_bytes()) {
+        if received.is_empty()
+            || !constant_time_eq(pending.state.expose().as_bytes(), received.as_bytes())
+        {
             return Err(DomainError::OAuthStateMismatch);
         }
 
@@ -237,17 +220,27 @@ impl SessionState {
         Ok(())
     }
 
-    pub fn select_org(&mut self, urn: &str) -> Result<Owner, DomainError> {
-        let auth = self.auth.as_mut().ok_or(DomainError::NotAuthenticated)?;
+    /// Validates that `urn` is in `available_orgs` without mutating state yet,
+    /// returning `(mode, token, owner)` so callers can persist before committing.
+    pub fn resolve_org_selection(
+        &self,
+        urn: &str,
+    ) -> Result<(TargetMode, SecretString, Owner), DomainError> {
+        let auth = self.auth.as_ref().ok_or(DomainError::NotAuthenticated)?;
         let chosen = auth
             .available_orgs
             .iter()
             .find(|o| o.urn == urn)
             .cloned()
             .ok_or(DomainError::InvalidOwnerSelection)?;
-        auth.owner = Some(chosen.clone());
+        Ok((auth.mode, auth.token.clone(), chosen))
+    }
+
+    pub fn commit_org_selection(&mut self, owner: Owner) -> Result<(), DomainError> {
+        let auth = self.auth.as_mut().ok_or(DomainError::NotAuthenticated)?;
+        auth.owner = Some(owner);
         auth.active_event = None;
-        Ok(chosen)
+        Ok(())
     }
 
     pub fn owner_and_token(&self) -> Result<(Owner, SecretString), DomainError> {
@@ -269,14 +262,19 @@ impl SessionState {
             .active_event
             .as_ref()
             .ok_or(DomainError::NoActiveEvent)?;
+        if event.ending {
+            return Err(DomainError::EventAlreadyEnding);
+        }
         Ok((event.asset.clone(), owner, auth.token.clone()))
     }
 
-    pub fn mark_published(&mut self) {
-        if let Some(auth) = self.auth.as_mut()
-            && let Some(event) = auth.active_event.as_mut()
-        {
-            event.published = true;
+    pub fn mark_published(&mut self, asset: &str) {
+        if let Some(auth) = self.auth.as_mut() {
+            if let Some(event) = auth.active_event.as_mut() {
+                if event.asset == asset {
+                    event.published = true;
+                }
+            }
         }
     }
 
@@ -296,19 +294,20 @@ impl SessionState {
     }
 
     pub fn finish_end_event(&mut self, asset: &str) {
-        if let Some(auth) = self.auth.as_mut()
-            && auth.active_event.as_ref().is_some_and(|e| e.asset == asset)
-        {
-            auth.active_event = None;
+        if let Some(auth) = self.auth.as_mut() {
+            if auth.active_event.as_ref().is_some_and(|e| e.asset == asset) {
+                auth.active_event = None;
+            }
         }
     }
 
     pub fn abort_end_event(&mut self, asset: &str) {
-        if let Some(auth) = self.auth.as_mut()
-            && let Some(event) = auth.active_event.as_mut()
-            && event.asset == asset
-        {
-            event.ending = false;
+        if let Some(auth) = self.auth.as_mut() {
+            if let Some(event) = auth.active_event.as_mut() {
+                if event.asset == asset {
+                    event.ending = false;
+                }
+            }
         }
     }
 
@@ -486,7 +485,7 @@ mod tests {
     }
 
     #[test]
-    fn select_org_only_accepts_authorized_orgs_and_guards_double_end() {
+    fn select_org_only_accepts_authorized_orgs_and_guards_publish_and_end() {
         let mut session = SessionState::default();
         let token = SecretString::new("tok_123").unwrap();
         session.set_authenticated(TargetMode::Organization, token, None);
@@ -498,11 +497,14 @@ mod tests {
             .unwrap();
 
         assert_eq!(
-            session.select_org("urn:li:organization:999"),
+            session.resolve_org_selection("urn:li:organization:999"),
             Err(DomainError::InvalidOwnerSelection)
         );
-        let chosen = session.select_org("urn:li:organization:42").unwrap();
+        let (_, _, chosen) = session
+            .resolve_org_selection("urn:li:organization:42")
+            .unwrap();
         assert_eq!(chosen.name, "Acme Corp");
+        session.commit_org_selection(chosen).unwrap();
 
         let ingest = IngestEndpoint::parse("rtmps://ingest.example.com:443/app/key123").unwrap();
         session
@@ -514,8 +516,24 @@ mod tests {
             })
             .unwrap();
 
+        // Wrong asset URN must not mark current event published.
+        session.mark_published("urn:li:digitalmediaAsset:stale");
+        assert!(
+            !session
+                .auth()
+                .unwrap()
+                .active_event
+                .as_ref()
+                .unwrap()
+                .published
+        );
+
         let (asset, _) = session.begin_end_event().unwrap();
         assert_eq!(asset, "urn:li:digitalmediaAsset:1");
+        assert_eq!(
+            session.publish_context(),
+            Err(DomainError::EventAlreadyEnding)
+        );
         assert_eq!(
             session.begin_end_event(),
             Err(DomainError::EventAlreadyEnding)

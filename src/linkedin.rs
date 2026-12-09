@@ -112,14 +112,7 @@ impl LinkedInClient {
             .await
             .map_err(LinkedInError::Network)?;
 
-        let status = response.status();
-        let bytes = response.bytes().await.map_err(LinkedInError::Network)?;
-        if !status.is_success() {
-            return Err(LinkedInError::ApiStatus {
-                status,
-                message: extract_safe_error(&bytes),
-            });
-        }
+        let bytes = read_response_bytes(response).await?;
 
         let payload: AccessTokenResponse = serde_json::from_slice(&bytes)
             .map_err(|_| LinkedInError::InvalidResponse("invalid OAuth token payload"))?;
@@ -344,18 +337,20 @@ impl LinkedInClient {
         }
 
         let response = req.send().await.map_err(LinkedInError::Network)?;
-        let status = response.status();
-        let bytes = response.bytes().await.map_err(LinkedInError::Network)?;
-
-        if !status.is_success() {
-            return Err(LinkedInError::ApiStatus {
-                status,
-                message: extract_safe_error(&bytes),
-            });
-        }
-
-        Ok(bytes.to_vec())
+        read_response_bytes(response).await
     }
+}
+
+async fn read_response_bytes(response: reqwest::Response) -> Result<Vec<u8>, LinkedInError> {
+    let status = response.status();
+    let bytes = response.bytes().await.map_err(LinkedInError::Network)?;
+    if !status.is_success() {
+        return Err(LinkedInError::ApiStatus {
+            status,
+            message: extract_safe_error(&bytes),
+        });
+    }
+    Ok(bytes.to_vec())
 }
 
 #[derive(Deserialize)]

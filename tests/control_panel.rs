@@ -162,6 +162,21 @@ fn test_creds() -> Credentials {
     }
 }
 
+async fn start_oauth(http: &Client, base: &str, csrf: &str, mode: &str) -> String {
+    let res = http
+        .post(format!("{base}/connect"))
+        .form(&[("_csrf", csrf), ("mode", mode)])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::SEE_OTHER);
+    let loc = Url::parse(res.headers()["location"].to_str().unwrap()).unwrap();
+    loc.query_pairs()
+        .find(|(k, _)| k == "state")
+        .map(|(_, v)| v.into_owned())
+        .unwrap()
+}
+
 #[tokio::test]
 async fn home_sets_security_headers_and_prompts_when_credentials_missing() {
     let dir = tempdir().unwrap();
@@ -171,7 +186,8 @@ async fn home_sets_security_headers_and_prompts_when_credentials_missing() {
 
     let res = no_redirect_client().get(&base).send().await.unwrap();
     assert_eq!(res.status(), StatusCode::OK);
-    assert!(res.headers().contains_key("content-security-policy"));
+    let csp = res.headers()["content-security-policy"].to_str().unwrap();
+    assert!(csp.contains("form-action 'self' https://www.linkedin.com"));
     assert_eq!(res.headers()["x-content-type-options"], "nosniff");
     assert_eq!(res.headers()["x-frame-options"], "DENY");
     assert_eq!(res.headers()["referrer-policy"], "no-referrer");
@@ -247,19 +263,7 @@ async fn oauth_callback_escapes_xss_and_rejects_missing_or_replayed_state() {
     assert_eq!(missing_state.status(), StatusCode::BAD_REQUEST);
 
     // Begin OAuth, consume state once, then verify replay fails.
-    let start = http
-        .post(format!("{base}/connect"))
-        .form(&[("_csrf", state.csrf_token()), ("mode", "member")])
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(start.status(), StatusCode::SEE_OTHER);
-    let loc = Url::parse(start.headers()["location"].to_str().unwrap()).unwrap();
-    let oauth_state = loc
-        .query_pairs()
-        .find(|(k, _)| k == "state")
-        .map(|(_, v)| v.into_owned())
-        .unwrap();
+    let oauth_state = start_oauth(&http, &base, state.csrf_token(), "member").await;
 
     let ok = http
         .get(format!(
@@ -295,19 +299,7 @@ async fn full_organization_broadcast_lifecycle_and_restart_persistence() {
     let csrf = state.csrf_token().to_string();
 
     // 1. Start OAuth for organization
-    let connect_res = http
-        .post(format!("{base}/connect"))
-        .form(&[("_csrf", csrf.as_str()), ("mode", "organization")])
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(connect_res.status(), StatusCode::SEE_OTHER);
-    let auth_url = Url::parse(connect_res.headers()["location"].to_str().unwrap()).unwrap();
-    let oauth_state = auth_url
-        .query_pairs()
-        .find(|(k, _)| k == "state")
-        .map(|(_, v)| v.into_owned())
-        .unwrap();
+    let oauth_state = start_oauth(&http, &base, &csrf, "organization").await;
 
     // 2. Complete OAuth callback
     let cb_res = http
@@ -448,18 +440,7 @@ async fn concurrent_end_requests_reject_duplicate_with_conflict() {
     let csrf = state.csrf_token().to_string();
 
     // Authenticate member + register an event
-    let start = http
-        .post(format!("{base}/connect"))
-        .form(&[("_csrf", csrf.as_str()), ("mode", "member")])
-        .send()
-        .await
-        .unwrap();
-    let loc = Url::parse(start.headers()["location"].to_str().unwrap()).unwrap();
-    let oauth_state = loc
-        .query_pairs()
-        .find(|(k, _)| k == "state")
-        .map(|(_, v)| v.into_owned())
-        .unwrap();
+    let oauth_state = start_oauth(&http, &base, &csrf, "member").await;
     http.get(format!("{base}/oauth/callback?code=c1&state={oauth_state}"))
         .send()
         .await
@@ -485,4 +466,51 @@ async fn concurrent_end_requests_reject_duplicate_with_conflict() {
 
     assert_eq!(statuses, [StatusCode::SEE_OTHER, StatusCode::CONFLICT]);
     assert_eq!(mock_state.end_calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn cancelled_end_request_still_completes_without_wedging_session() {
+    let dir = tempdir().unwrap();
+    let (mock_base, mock_state) = spawn_mock_linkedin().await;
+    let (base, state) = spawn_control_panel(
+        dir.path().to_path_buf(),
+        Some(test_creds()),
+        &mock_base,
+        Duration::from_millis(120),
+    )
+    .await;
+    let http = no_redirect_client();
+    let csrf = state.csrf_token().to_string();
+
+    let oauth_state = start_oauth(&http, &base, &csrf, "member").await;
+    http.get(format!("{base}/oauth/callback?code=c2&state={oauth_state}"))
+        .send()
+        .await
+        .unwrap();
+    http.post(format!("{base}/register"))
+        .form(&[("_csrf", csrf.as_str()), ("region", "WEST_EUROPE")])
+        .send()
+        .await
+        .unwrap();
+
+    // Abort the /end request mid-grace-period by using a 30ms client timeout.
+    let short_timeout_client = Client::builder()
+        .timeout(Duration::from_millis(30))
+        .redirect(redirect::Policy::none())
+        .build()
+        .unwrap();
+    let aborted = short_timeout_client
+        .post(format!("{base}/end"))
+        .form(&[("_csrf", csrf.as_str())])
+        .send()
+        .await;
+    assert!(aborted.is_err());
+
+    // Wait for the detached task to complete the grace period and end call.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(mock_state.end_calls.load(Ordering::SeqCst), 1);
+
+    // The active event should now be cleared (not wedged with ending=true).
+    let home_html = http.get(&base).send().await.unwrap().text().await.unwrap();
+    assert!(!home_html.contains("3. Configure OBS"));
 }

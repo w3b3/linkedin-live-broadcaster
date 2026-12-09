@@ -16,12 +16,7 @@ pub struct SecretString(String);
 
 impl SecretString {
     pub fn new(value: impl Into<String>) -> Option<Self> {
-        let trimmed = value.into().trim().to_string();
-        if trimmed.is_empty() {
-            None
-        } else {
-            Some(Self(trimmed))
-        }
+        trim_non_empty(value.into()).map(Self)
     }
 
     pub fn expose(&self) -> &str {
