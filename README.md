@@ -1,77 +1,86 @@
 # LinkedIn Live Broadcaster
 
-Plan for a local tool to set up and manage LinkedIn Live streams, including broadcasts to the Brasileiro.ca Company Page.
+A lean, local Rust control panel for setting up and managing LinkedIn Live broadcasts while **OBS** (or FFmpeg) handles video encoding over RTMPS.
 
-## Feasibility
+```text
+Browser ──► Local Rust control panel (127.0.0.1:8765) ──► LinkedIn Live API
+OBS     ────────────────────────────────────────────────► LinkedIn RTMPS ingest
+```
 
-LinkedIn's Live Events API supports both member and organization owners. A Company Page is a supported target when the authorizing member has the required Page admin role and the Page is eligible for LinkedIn Live. Personal profile and Page access are separate, and API scopes for member and organization broadcasting cannot be combined in one OAuth authorization request.
+## Features
 
-The API currently has Development and Standard tiers. Development has limited API quotas; Standard requires LinkedIn review and a demonstration against its certification cases. Broadcaster eligibility is an additional requirement. This access approval is the main project dependency.
+- **Separate OAuth flows** for personal profiles (`r_liteprofile r_member_live w_member_live`) and Company Pages (`r_organization_admin r_organization_live w_organization_live`).
+- **Explicit target selection** from administered Company Pages before event registration.
+- **OBS-ready RTMPS split**: separates the LinkedIn RTMPS URL into OBS's Custom **Server** and **Stream key** fields.
+- **Safe broadcast lifecycle**: checks live recipe readiness (`AVAILABLE`) before publishing, guards against duplicate end calls, and persists the authenticated target locally across restarts.
+- **Hardened local web UI**: loopback-only binding, CSRF + `Origin` validation on `POST` routes, single-use CSPRNG OAuth `state`, HTML escaping, `Cache-Control: no-store`, CSP headers, and atomic `0600` token persistence.
 
-## Proposed first version
+## Prerequisites
 
-Build a local control panel for OAuth, target selection, event setup, and stream lifecycle. Use OBS or FFmpeg as the encoder and forward its RTMPS output to LinkedIn, rather than building video encoding into the app.
+1. **Rust stable** (`1.85+`, edition 2024).
+2. **LinkedIn Developer App** with Live Events API access and the OAuth redirect URL registered as:
+   ```text
+   http://127.0.0.1:8765/oauth/callback
+   ```
+3. **Broadcaster eligibility**: LinkedIn separates API product access (Development vs. Standard tier) from member/Page broadcaster eligibility. Both must be satisfied for live API calls to succeed.
 
-### Scope
+## Quick Start
 
-1. **Check prerequisites**
-   - Confirm the Brasileiro.ca Page is eligible for LinkedIn Live.
-   - Confirm the operator is a Page Administrator and has personal-profile Live access if that target is desired.
-   - Create/select a LinkedIn developer app and request Live Events API access.
-2. **Connect and select a target**
-   - Implement LinkedIn OAuth with least-privilege scopes.
-   - Use separate authorization paths for member and organization broadcasting.
-   - List available organization targets and require explicit selection before creating an event.
-3. **Register a live event**
-   - Register the event for the chosen Person or Organization URN.
-   - Display the RTMPS ingest URL and stream key for OBS/FFmpeg.
-   - Keep credentials local and redact them from logs and diagnostics.
-4. **Manage the broadcast**
-   - Wait for ingest to start before creating the LinkedIn post.
-   - Show event/recipe status and provide an explicit end-event action.
-   - Handle LinkedIn's registration and ingest timeouts with clear recovery guidance.
-5. **Verify and prepare for approval**
-   - Exercise the flow with Development Tier access and a low-risk test.
-   - Confirm that the intended Page is the event owner and that the resulting post is visible there.
-   - Capture LinkedIn's Standard Tier certification evidence before launch.
+Provide your LinkedIn app credentials via environment variables (recommended) or ignored local files in the working directory:
 
-## Acceptance criteria
+```sh
+export LINKEDIN_CLIENT_ID="your_client_id"
+export LINKEDIN_CLIENT_SECRET="your_client_secret"
+cargo run --release
+```
 
-- The operator can authenticate for either a personal profile or an authorized Company Page using the appropriate scopes.
-- The selected target is visible and confirmed before event registration.
-- An event can be registered, streamed through an external RTMPS encoder, posted after ingest begins, monitored, and ended.
-- Stream credentials and OAuth tokens are never written to logs or committed files.
-- The setup documentation distinguishes LinkedIn broadcaster eligibility from API tier approval.
+Or create `.linkedin_client_id` and `.linkedin_client_secret` (one value per file; both are gitignored) and run:
 
-## API notes
+```sh
+cargo run --release
+```
 
-- Live asset registration uses `liveAssetActions` with the `register` action and an owner URN (`urn:li:person:…` or `urn:li:organization:…`).
-- Page owners are Organization URNs; LinkedIn requires the member to be an Organization Administrator to post on behalf of that Page.
-- Prefer RTMPS when LinkedIn provides an RTMPS ingest URL.
-- Create the post only after ingestion begins.
+Then open `http://127.0.0.1:8765`:
+
+1. Choose **Company Page** or **Personal profile** and click **Connect**.
+2. If broadcasting to a Company Page, click **Choose an administered Page** and select the target Page.
+3. Choose an ingest region and click **Register event**.
+4. In OBS, open **Settings → Stream → Custom**, paste the displayed **Server** and **Stream key**, and start streaming.
+   - Recommended OBS settings: H.264 / AAC, 16:9, up to 1080p / 30 fps, ~6 Mbps video, 128 kbps audio.
+5. Once ingest is active, enter your LinkedIn post text and click **Publish live post**.
+6. Stop streaming in OBS first, then click **End event after stopping OBS**.
+
+## Architecture
+
+```text
+src/
+├── main.rs      # Loopback server startup and graceful shutdown
+├── lib.rs       # Crate root
+├── config.rs    # Redacted secrets, credential loading, atomic 0600 token store
+├── domain.rs    # Typed modes/regions, RTMPS URL splitting, session state machine
+├── linkedin.rs  # Shared-client typed LinkedIn v2 API wrapper
+└── web.rs       # Axum router, CSRF/Origin guards, security headers, escaped HTML views
+```
+
+## Development
+
+```sh
+cargo fmt --all -- --check
+cargo clippy --all-targets -- -D warnings
+cargo test
+```
+
+## Limitations
+
+- Single-user local tool; active event details stay in memory and must be re-registered after a restart.
+- OAuth token refresh is not implemented yet; reconnect when a token expires.
+
+## Security & License
+
+See [SECURITY.md](SECURITY.md) for the local trust model and vulnerability reporting, and [LICENSE](LICENSE) (MIT).
 
 ## References
 
-- [Live Events API](https://learn.microsoft.com/en-ca/linkedin/consumer/integrations/live-video/)
+- [LinkedIn Live Events API](https://learn.microsoft.com/en-ca/linkedin/consumer/integrations/live-video/)
 - [LinkedIn Live access criteria](https://www.linkedin.com/help/billing/answer/a568503)
 - [LinkedIn Live troubleshooting](https://www.linkedin.com/help/linkedin/answer/a547396)
-
-## Run the local OBS control panel
-
-Requires Rust stable (edition 2024).
-
-1. Create the LinkedIn developer app redirect URL `http://127.0.0.1:8765/oauth/callback` and request Live Events API access for the target type you intend to use.
-2. Put the app client ID in `.linkedin_client_id` and the client secret in `.linkedin_client_secret`, one value per file. These files are ignored by Git.
-3. Start the local server:
-
-   ```sh
-   cargo run --release
-   ```
-
-4. Open `http://127.0.0.1:8765`, connect either a Company Page or personal profile, choose the Page if applicable, and register a stream.
-5. In OBS choose **Settings → Stream → Custom**. Copy the displayed RTMPS server and stream key; start streaming.
-6. Once LinkedIn reports the live recipe as available, enter post text and publish. Stop OBS first, then end the LinkedIn event.
-
-The app binds only to loopback. OAuth tokens are stored in `.linkedin_tokens.json` with owner-only file permissions. The ingest URL is secret while active; do not share screenshots or logs containing it. Configure OBS for H.264/AAC, 16:9, up to 1080p/30 fps, 6 Mbps video and 128 kbps audio. LinkedIn may require product access and broadcaster eligibility before API calls succeed.
-
-The current implementation is a single-user local prototype. Active event details stay in memory and must be recreated after restarting; OAuth token refresh is not implemented yet.
