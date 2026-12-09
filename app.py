@@ -54,6 +54,8 @@ class Handler(BaseHTTPRequestHandler):
         pass  # Never let request URLs/tokens leak to stdout.
 
     def send(self, body, status=200):
+        if isinstance(body, tuple):
+            body, status = body
         raw = body.encode()
         self.send_response(status)
         self.send_header("Content-Type", "text/html; charset=utf-8")
