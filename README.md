@@ -58,14 +58,14 @@ Build a local control panel for OAuth, target selection, event setup, and stream
 
 ## Run the local OBS control panel
 
-Requires Python 3.10+ and no third-party packages.
+Requires Rust stable (edition 2024).
 
 1. Create the LinkedIn developer app redirect URL `http://127.0.0.1:8765/oauth/callback` and request Live Events API access for the target type you intend to use.
 2. Put the app client ID in `.linkedin_client_id` and the client secret in `.linkedin_client_secret`, one value per file. These files are ignored by Git.
 3. Start the local server:
 
    ```sh
-   python3 app.py
+   cargo run --release
    ```
 
 4. Open `http://127.0.0.1:8765`, connect either a Company Page or personal profile, choose the Page if applicable, and register a stream.
@@ -74,4 +74,4 @@ Requires Python 3.10+ and no third-party packages.
 
 The app binds only to loopback. OAuth tokens are stored in `.linkedin_tokens.json` with owner-only file permissions. The ingest URL is secret while active; do not share screenshots or logs containing it. Configure OBS for H.264/AAC, 16:9, up to 1080p/30 fps, 6 Mbps video and 128 kbps audio. LinkedIn may require product access and broadcaster eligibility before API calls succeed.
 
-The current implementation is a single-user local prototype: it keeps the active event in memory, does not refresh expired OAuth tokens, and currently requires a fresh event after restarting the app.
+The current implementation is a single-user local prototype. Active event details stay in memory and must be recreated after restarting; OAuth token refresh is not implemented yet.

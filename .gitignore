@@ -3,3 +3,4 @@
 .linkedin_tokens.json
 .env
 __pycache__/
+target/
