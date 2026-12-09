@@ -1,0 +1,5 @@
+.linkedin_client_id
+.linkedin_client_secret
+.linkedin_tokens.json
+.env
+__pycache__/
