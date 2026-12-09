@@ -1,6 +1,16 @@
+# LinkedIn credentials and persisted OAuth tokens (never commit)
 .linkedin_client_id
 .linkedin_client_secret
 .linkedin_tokens.json
+.linkedin_tokens.tmp.*
+.linkedin_*
+
+# Local environment and key material
 .env
-__pycache__/
+.env.*
+*.pem
+*.key
+
+# Build and OS artifacts
 target/
+.DS_Store
